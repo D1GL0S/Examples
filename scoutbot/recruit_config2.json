@@ -1,0 +1,59 @@
+{
+  "tesseract_path": "D:\\programms\\Tesseract\\tesseract.exe",
+  "tessdata_dir": "D:\\programms\\Tesseract\\tessdata",
+  "osrs_icon": [
+    100,
+    940
+  ],
+  "chat_box": [
+    7,
+    460
+  ],
+  "minimap_tl": [
+    15,
+    410
+  ],
+  "minimap_br": [
+    525,
+    860
+  ],
+  "chat_region": [
+    8,
+    758,
+    515,
+    137
+  ],
+  "iron_check_region": [
+    7,
+    821,
+    510,
+    56
+  ],
+  "context_menu_region": [
+    0,
+    300,
+    600,
+    600
+  ],
+  "home_region": [
+    0,
+    0,
+    100,
+    100
+  ],
+  "my_nickname": "YourNick",
+  "img_loop": "loop.png",
+  "img_loot": "Loot.png",
+  "max_players": 2,
+  "loot_confidence": 0.9,
+  "world_switch_min": 8.0,
+  "world_switch_max": 10.5,
+  "nick_match_threshold": 0.75,
+  "reply_timeout": 30,
+  "ai_approve_timeout": 4.0,
+  "hotkey_stop": "F11",
+  "hotkey_approve": "F1",
+  "hotkey_reject": "F2",
+  "debug_screenshots": true,
+  "debug_verbose": true
+}

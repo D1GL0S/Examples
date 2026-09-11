@@ -1,0 +1,99 @@
+{
+  "tesseract_path": "D:\\programms\\Tesseract\\tesseract.exe",
+  "tessdata_dir": "D:\\programms\\Tesseract\\tessdata",
+  "osrs_icon": [
+    127,
+    931
+  ],
+  "chat_box": [
+    7,
+    460
+  ],
+  "minimap_tl": [
+    15,
+    410
+  ],
+  "minimap_br": [
+    525,
+    860
+  ],
+  "chat_region": [
+    5,
+    757,
+    519,
+    142
+  ],
+  "iron_check_region": [
+    7,
+    821,
+    510,
+    56
+  ],
+  "context_menu_region": [
+    4,
+    382,
+    531,
+    485
+  ],
+  "inventory_region": [
+    0,
+    0,
+    300,
+    500
+  ],
+  "yellow_rect_region": [
+    0,
+    0,
+    800,
+    600
+  ],
+  "my_nickname": "Benotic",
+  "minimap_game_scale": 4,
+  "img_loot": "Loot.png",
+  "img_trade": "trade.png",
+  "img_gold": "gold.PNG",
+  "img_offer_x": "offer-x.png",
+  "img_trade_confirm": "trade_confirm.png",
+  "img_trade_confirm_2": "trade_confirm_2.png",
+  "gold_icon_pos": [
+    950,
+    500
+  ],
+  "offer_x_btn_pos": [
+    980,
+    520
+  ],
+  "trade_gp_input": [
+    920,
+    450
+  ],
+  "trade_confirm_btn": [
+    260,
+    616
+  ],
+  "trade_confirm_btn_2": [
+    0,
+    0
+  ],
+  "trade_right_region": [
+    780,
+    380,
+    350,
+    80
+  ],
+  "trade_button_check_interval": 1.0,
+  "trade_button_timeout": 10,
+  "max_players": 3,
+  "loot_confidence": 0.9,
+  "nick_match_threshold": 0.75,
+  "world_switch_min": 8.0,
+  "world_switch_max": 10.5,
+  "reply_timeout": 30,
+  "ai_approve_timeout": 4.0,
+  "hotkey_stop": "F11",
+  "hotkey_approve": "F1",
+  "hotkey_reject": "F2",
+  "debug_screenshots": true,
+  "debug_verbose": true,
+  "anthropic_api_key": ""
+}

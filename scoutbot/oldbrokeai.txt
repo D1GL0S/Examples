@@ -1,0 +1,1709 @@
+"""
+recruit_main.py — логика бота.
+Запуск: python recruit_main.py
+"""
+
+import os, time, math, random, re, json, threading
+import pyautogui, pytesseract, keyboard
+import cv2
+import numpy as np
+from PIL import Image, ImageGrab
+import PIL.ImageOps
+from anthropic import Anthropic
+
+from recruit_config import cfg, load_config, save_config, _apply_tesseract
+from recruit_lines  import pick, pick_decline
+import recruit_gui as gui
+
+pyautogui.FAILSAFE = False
+DEBUG_DIR = 'debug'
+os.makedirs(DEBUG_DIR, exist_ok=True)
+
+# ════════════════════════════════════════════════════════════
+#  СТОП-СОБЫТИЕ
+# ════════════════════════════════════════════════════════════
+_stop_event = threading.Event()
+bot_running = False
+
+def is_running():
+    return bot_running
+
+# ════════════════════════════════════════════════════════════
+#  СТАТИСТИКА И ЛОГ
+# ════════════════════════════════════════════════════════════
+_stats = {"found": 0, "ironman": 0, "added": 0, "wrong": 0, "worlds": 0}
+
+def log(msg, level='INFO'):
+    ts = time.strftime('%H:%M:%S')
+    print(f"[{ts}] [{level}] {msg}")
+    gui.gui_log(msg, level)
+
+def dbg(msg):
+    if cfg.get("debug_verbose"):
+        log(msg, 'DEBUG')
+
+def upd_stats():
+    gui.gui_update_stats(_stats)
+
+# ════════════════════════════════════════════════════════════
+#  FEEDBACK
+# ════════════════════════════════════════════════════════════
+FEEDBACK_FILE = 'feedback_log.json'
+feedback_log  = []
+
+def load_feedback():
+    global feedback_log
+    if os.path.exists(FEEDBACK_FILE):
+        with open(FEEDBACK_FILE, 'r', encoding='utf-8') as f:
+            feedback_log = json.load(f)
+    log(f"Feedback: {len(feedback_log)} записей")
+
+def save_feedback(player_msg, ai_reply, approved):
+    feedback_log.append({
+        "player_msg": player_msg, "ai_reply": ai_reply,
+        "approved": approved, "timestamp": time.strftime('%Y-%m-%d %H:%M:%S'),
+    })
+    with open(FEEDBACK_FILE, 'w', encoding='utf-8') as f:
+        json.dump(feedback_log, f, ensure_ascii=False, indent=2)
+
+def build_feedback_context():
+    if not feedback_log:
+        return ""
+    good = [f for f in feedback_log if     f['approved']][-6:]
+    bad  = [f for f in feedback_log if not f['approved']][-6:]
+    ctx  = "\n\nExamples of GOOD replies:\n"
+    for f in good:
+        ctx += f'  Player: "{f["player_msg"]}" → You: "{f["ai_reply"]}"\n'
+    if bad:
+        ctx += "\nExamples of BAD replies (avoid):\n"
+        for f in bad:
+            ctx += f'  Player: "{f["player_msg"]}" → You (wrong): "{f["ai_reply"]}"\n'
+    return ctx
+
+# ════════════════════════════════════════════════════════════
+#  ANTHROPIC
+# ════════════════════════════════════════════════════════════
+client = Anthropic()
+SYSTEM_PROMPT = """You are a friendly OSRS player having a casual in-game chat.
+Your style: very casual, short sentences, OSRS slang (gl, gz, lmao, ngl, hmu, tbh, lol).
+Keep replies SHORT — max 80 characters (OSRS chat limit).
+Reply ONLY with the message text, nothing else. Never sound like a bot."""
+
+# ════════════════════════════════════════════════════════════
+#  ХЕЛПЕРЫ МЫШИ / ПЕЧАТИ
+# ════════════════════════════════════════════════════════════
+def human_delay(mn=0.2, mx=0.6):
+    t = random.uniform(mn, mx)
+    dbg(f"Задержка {t:.2f}с")
+    time.sleep(t)
+
+def human_move(x, y, duration=None):
+    if duration is None:
+        duration = random.uniform(0.2, 0.5)
+    pyautogui.moveTo(x + random.randint(-3, 3),
+                     y + random.randint(-3, 3),
+                     duration=duration, tween=pyautogui.easeOutQuad)
+
+def human_click_btn(button='right', clicks=1):
+    interval = random.uniform(0.08, 0.2) if clicks == 2 else 0.1
+    for _ in range(clicks):
+        pyautogui.click(button=button)
+        if clicks > 1:
+            time.sleep(interval)
+
+def human_click(x, y, button='left'):
+    human_move(x, y)
+    human_delay(0.05, 0.15)
+    pyautogui.click(button=button)
+
+def human_type(text, wpm_range=(50, 80)):
+    for char in text:
+        if random.random() < 0.03 and char.isalpha():
+            wrong = random.choice('abcdefghijklmnopqrstuvwxyz')
+            pyautogui.typewrite(wrong, interval=0)
+            time.sleep(random.uniform(0.06, 0.18))
+            pyautogui.press('backspace')
+            time.sleep(random.uniform(0.04, 0.09))
+        wpm   = random.uniform(*wpm_range)
+        delay = 60 / (wpm * 5)
+        pyautogui.typewrite(char, interval=0)
+        time.sleep(delay + random.uniform(-0.01, 0.025))
+
+def send_chat(msg):
+    cb = cfg["chat_box"]
+    log(f"→ Чат: '{msg}'", 'OK')
+    time.sleep(random.uniform(1.2, 3.5))
+    human_click(cb[0], cb[1])
+    human_delay(0.1, 0.25)
+    human_type(msg)
+    human_delay(0.08, 0.2)
+    pyautogui.press('enter')
+
+# ════════════════════════════════════════════════════════════
+#  OCR ХЕЛПЕРЫ
+# ════════════════════════════════════════════════════════════
+def grab_region_pil(x, y, w, h):
+    return ImageGrab.grab(bbox=(x, y, x+w, y+h))
+
+def grab_region_cv2(x, y, w, h):
+    img_pil = grab_region_pil(x, y, w, h)
+    img     = np.array(img_pil.convert('RGB'))
+    return img[:, :, ::-1].copy()
+
+def save_debug_img_cv2(img_cv2, name):
+    if cfg.get("debug_screenshots"):
+        ts   = time.strftime('%H%M%S')
+        path = os.path.join(DEBUG_DIR, f"{ts}_{name}.png")
+        cv2.imwrite(path, img_cv2)
+        dbg(f"Debug: {path}")
+
+def save_debug_img_pil(img_pil, name):
+    if cfg.get("debug_screenshots"):
+        ts   = time.strftime('%H%M%S')
+        path = os.path.join(DEBUG_DIR, f"{ts}_{name}.png")
+        img_pil.save(path)
+        dbg(f"Debug: {path}")
+
+def normalize_name(name):
+    return re.sub(r'[^a-z0-9 _-]', '', name.lower().strip())
+
+def _levenshtein_ratio(s, t):
+    """
+    Similarity ratio на основе расстояния Левенштейна.
+    1.0 = идентично, 0.0 = полностью разные.
+    Более строгое чем посимвольное пересечение.
+    """
+    m, n = len(s), len(t)
+    if m == 0 and n == 0:
+        return 1.0
+    if m == 0 or n == 0:
+        return 0.0
+    dp = list(range(n + 1))
+    for i in range(1, m + 1):
+        prev = i
+        for j in range(1, n + 1):
+            cost = 0 if s[i-1] == t[j-1] else 1
+            curr = min(dp[j] + 1, prev + 1, dp[j-1] + cost)
+            dp[j-1] = prev
+            prev = curr
+        dp[n] = prev
+    dist = dp[n]
+    return 1.0 - dist / max(m, n)
+
+def names_match(a, b, threshold=None):
+    """
+    Сравнивает два ника. Использует расстояние Левенштейна — строже
+    чем посимвольное пересечение (которое давало Anor~EscanorI=56%).
+    Также проверяет: один содержится в другом (OCR может обрезать начало/конец).
+    """
+    if threshold is None:
+        threshold = cfg.get("nick_match_threshold", 0.75)
+
+    def clean(s):
+        s = normalize_name(s)
+        # OCR-замены
+        s = s.replace('|','l').replace('0','o').replace('1','l').replace(' ','')
+        return s
+
+    ca, cb = clean(a), clean(b)
+    dbg(f"Сравнение: '{ca}' vs '{cb}'")
+
+    if not ca or not cb:
+        log("Один из ников пустой", 'WARN')
+        return False
+
+    # Точное совпадение
+    if ca == cb:
+        log(f"Ники совпали (точно): '{a}' ~ '{b}'", 'OK')
+        return True
+
+    # Один содержит другой (OCR мог срезать первые/последние символы)
+    # Но только если короткий не слишком мал (минимум 4 символа)
+    shorter = ca if len(ca) <= len(cb) else cb
+    longer  = cb if len(ca) <= len(cb) else ca
+    if len(shorter) >= 4 and shorter in longer:
+        # Проверяем что короткий составляет >= 60% длинного
+        ratio = len(shorter) / len(longer)
+        if ratio >= 0.6:
+            log(f"Ники совпали (подстрока {ratio:.0%}): '{a}' ~ '{b}'", 'OK')
+            return True
+
+    # Расстояние Левенштейна
+    lev = _levenshtein_ratio(ca, cb)
+    log(f"Сходство (Levenshtein) '{a}'~'{b}': {lev:.0%} (порог {threshold:.0%})")
+    if lev >= threshold:
+        log(f"Ники совпали: '{a}' ~ '{b}'", 'OK')
+        return True
+
+    log(f"Ники НЕ совпали: '{a}' vs '{b}'", 'WARN')
+    return False
+
+# ════════════════════════════════════════════════════════════
+#  OCR OSRS МЕНЮ — cv2 + runescape2 по context_menu_region
+# ════════════════════════════════════════════════════════════
+def _ocr_region_runescape(img_cv2, scale_pct=247, thresh_val=138):
+    """
+    Масштабирует, делает THRESH_BINARY_INV, OCR с runescape2.
+    Возвращает (text, data_dict, scale_factor).
+    """
+    new_w = int(img_cv2.shape[1] * scale_pct / 100)
+    new_h = int(img_cv2.shape[0] * scale_pct / 100)
+    resized   = cv2.resize(img_cv2, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    gray      = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+    _, thresh = cv2.threshold(gray, thresh_val, 255, cv2.THRESH_BINARY_INV)
+
+    tessdata = cfg["tessdata_dir"]
+    whitelist = ('abcdefghijklmnopqrstuvwxyz'
+                 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_() ')
+
+    try:
+        data = pytesseract.image_to_data(
+            thresh, lang='runescape2',
+            output_type=pytesseract.Output.DICT,
+            config=(f'-c tessedit_char_whitelist="{whitelist}" '
+                    f'--tessdata-dir "{tessdata}"')
+        )
+    except Exception as e:
+        dbg(f"runescape2 недоступен ({e}), eng")
+        data = pytesseract.image_to_data(
+            thresh, lang='eng',
+            output_type=pytesseract.Output.DICT,
+            config='--psm 11'
+        )
+    return thresh, data, scale_pct / 100
+
+
+def _ocr_full_text(thresh, tessdata, whitelist):
+    """Возвращает полный текст OCR одной строкой (для regex-поиска)."""
+    try:
+        return pytesseract.image_to_string(
+            thresh, lang='runescape2',
+            config=(f'-c tessedit_char_whitelist="{whitelist}" '
+                    f'--tessdata-dir "{tessdata}"')
+        )
+    except Exception:
+        return pytesseract.image_to_string(thresh, lang='eng', config='--psm 6')
+
+
+def _find_trade_word_coords(data, sf, rx, ry, osrs_name=None):
+    """
+    Ищет координаты строки Trade в контекст-меню.
+    Стратегия: ищем 'trade' рядом с именем / 'with' / 'level' — исключает мусор.
+    Fallback: первое слово с 'trade'.
+    """
+    words, lefts, tops = data['text'], data['left'], data['top']
+    norm_name = osrs_name.lower().replace(' ', '') if osrs_name else ''
+
+    # Проход 1: ищем 'trade' с контекстом (имя / with / level рядом)
+    for i, w in enumerate(words):
+        if 'trade' not in w.lower():
+            continue
+        ctx_words = [x.lower() for x in words[max(0, i-2):i+5]]
+        ctx_str   = ''.join(ctx_words)
+        has_with  = any('with' in cw for cw in ctx_words)
+        has_name  = bool(norm_name) and norm_name[:4] in ctx_str
+        has_level = 'level' in ctx_str
+        if has_with or has_name or has_level:
+            cx = int(lefts[i] / sf) + rx
+            cy = int(tops[i]  / sf) + ry + 10
+            dbg(f"Trade coords (точный): '{w}' → ({cx},{cy})")
+            return cx, cy
+
+    # Проход 2: любое слово с 'trade'
+    for i, w in enumerate(words):
+        if 'trade' in w.lower():
+            cx = int(lefts[i] / sf) + rx
+            cy = int(tops[i]  / sf) + ry + 10
+            dbg(f"Trade coords (fallback): '{w}' → ({cx},{cy})")
+            return cx, cy
+
+    return None, None
+
+
+def _find_keyword_coords(data, sf, rx, ry, keyword1, keyword2=None):
+    """Ищет координаты ключевого слова в data."""
+    words, lefts, tops = data['text'], data['left'], data['top']
+    window = 2 if keyword2 else 1
+    for i in range(len(words) - window + 1):
+        chunk = ' '.join(words[i:i+window]).lower()
+        if keyword1 in chunk and (not keyword2 or keyword2 in chunk):
+            cx = int(lefts[i] / sf) + rx
+            cy = int(tops[i]  / sf) + ry
+            return cx, cy
+    return None, None
+
+
+def find_trade_in_menu_ocr(near_x=None, near_y=None):
+    """
+    OCR области контекст-меню OSRS.
+    near_x, near_y — координаты правого клика. Если заданы, ищем меню
+    В ОГРАНИЧЕННОЙ ОБЛАСТИ вокруг этой точки (±300px), а не по всему
+    context_menu_region. Это исключает ложные срабатывания по чату.
+    Возвращает (x, y, osrs_name) или (None, None, None).
+    """
+    log("Ищем 'Trade with X' в меню OSRS...")
+
+    # Если знаем где кликнули — сужаем область поиска
+    if near_x is not None and near_y is not None:
+        sw, sh = pyautogui.size()
+        margin = 320  # меню никогда не появляется дальше 320px от клика
+        rx = max(0, near_x - margin)
+        ry = max(0, near_y - margin)
+        rr = min(sw, near_x + margin)
+        rb = min(sh, near_y + margin)
+        rw = rr - rx
+        rh = rb - ry
+        log(f"Область поиска меню: ({rx},{ry},{rw},{rh})", 'DEBUG')
+    else:
+        rx, ry, rw, rh = cfg["context_menu_region"]
+
+    img_cv2           = grab_region_cv2(rx, ry, rw, rh)
+    thresh, data, sf  = _ocr_region_runescape(img_cv2)
+    save_debug_img_cv2(thresh, "context_menu_thresh")
+
+    tessdata  = cfg["tessdata_dir"]
+    whitelist = ('abcdefghijklmnopqrstuvwxyz'
+                 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_() ')
+
+    # Полный текст для regex
+    full_text = _ocr_full_text(thresh, tessdata, whitelist)
+    dbg(f"Полный текст меню:\n{full_text.strip()[:400]}")
+
+    # Ищем "Trade with NAME (level-N)" или "TradewithNAME(level-N)"
+    # Разные варианты склейки которые даёт OCR
+    patterns = [
+        # Нормальный: "Trade with Hocticc (level-125)"
+        r'[Tt]rade\s+[Ww]ith\s+([A-Za-z0-9][A-Za-z0-9 _-]*?)\s*[\(\[]',
+        # Склеенный: "TradewithHocticc(level-125)"
+        r'[Tt]rade\s*[Ww]ith\s*([A-Za-z0-9][A-Za-z0-9_-]+)\s*[\(\[]',
+        # Без скобки в конце строки
+        r'[Tt]rade\s*[Ww]ith\s+([A-Za-z0-9][A-Za-z0-9 _-]{1,20}?)(?:\s*$|\n)',
+        # Самый жёсткий — 'Trade' потом до '(' всё подряд
+        r'[Tt]rade[Ww]ith([A-Za-z0-9][A-Za-z0-9_-]+)',
+    ]
+
+    osrs_name = None
+    for pat in patterns:
+        m = re.search(pat, full_text)
+        if m:
+            osrs_name = m.group(1).strip()
+            # Убираем слово "with" если оно попало в имя (при склейке)
+            osrs_name = re.sub(r'^[Ww]ith\s*', '', osrs_name).strip()
+            if len(osrs_name) >= 2:
+                dbg(f"Regex паттерн '{pat}' → '{osrs_name}'")
+                break
+            else:
+                osrs_name = None
+
+    if not osrs_name:
+        log("'Trade with' не найдено (regex)", 'WARN')
+        if cfg.get("debug_verbose"):
+            dbg(f"Слова в меню: {[w for w in data['text'] if w.strip()][:30]}")
+        return None, None, None
+
+    # Координаты — находим слово 'trade' в word-data
+    cx, cy = _find_trade_word_coords(data, sf, rx, ry, osrs_name=osrs_name)
+    if cx is None:
+        # Fallback: середина региона
+        cx, cy = rx + rw // 4, ry + rh // 2
+        dbg("Координаты Trade: fallback к центру региона")
+
+    log(f"OSRS меню: 'Trade with {osrs_name}' на ({cx},{cy})", 'OK')
+    return cx, cy, osrs_name
+
+
+def find_option_in_menu_ocr(keyword1, keyword2=None, near_x=None, near_y=None):
+    """
+    Ищет произвольный пункт меню (напр. 'add friend').
+    near_x/near_y — если заданы, ищем только в радиусе 320px от них.
+    """
+    if near_x is not None and near_y is not None:
+        sw, sh = pyautogui.size()
+        margin = 320
+        rx = max(0, near_x - margin)
+        ry = max(0, near_y - margin)
+        rw = min(sw, near_x + margin) - rx
+        rh = min(sh, near_y + margin) - ry
+    else:
+        rx, ry, rw, rh = cfg["context_menu_region"]
+    img_cv2           = grab_region_cv2(rx, ry, rw, rh)
+    thresh, data, sf  = _ocr_region_runescape(img_cv2)
+
+    tessdata  = cfg["tessdata_dir"]
+    whitelist = ('abcdefghijklmnopqrstuvwxyz'
+                 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_() ')
+
+    full_text = _ocr_full_text(thresh, tessdata, whitelist)
+    search    = f"{keyword1}.*{keyword2}" if keyword2 else keyword1
+
+    # Пробуем найти через word-data (точнее для координат)
+    cx, cy = _find_keyword_coords(data, sf, rx, ry, keyword1, keyword2)
+    if cx:
+        dbg(f"'{keyword1} {keyword2 or ''}' на ({cx},{cy})")
+        return cx, cy
+
+    # Fallback: если в полном тексте есть — возвращаем приближённые координаты
+    if re.search(search, full_text, re.IGNORECASE):
+        cx, cy = rx + rw // 4, ry + rh // 2
+        log(f"'{keyword1}' найдено в тексте (approx coords {cx},{cy})", 'WARN')
+        return cx, cy
+
+    log(f"'{keyword1} {keyword2 or ''}' не найдено", 'WARN')
+    return None, None
+
+# ════════════════════════════════════════════════════════════
+#  OCR DISCORD-КАРТОЧКИ
+#
+#  Структура карточки (правее зелёной полоски Loot.png):
+#    строка 1: [аватар]  Falcon Scout  APP  10/11/25, ...
+#    строка 2: [ИМЯ ИГРОКА]   ← нас интересует эта строка
+#    строка 3: Current World  493
+#    строка 4: Combat Level   126
+#    ...
+#
+#  Проблема "V ndetta": ник может начинаться левее позиции
+#  слова "Falcon" потому что иконка аккаунта/цифра стоит
+#  перед именем. Поэтому crop берём с x=0 карточки.
+# ════════════════════════════════════════════════════════════
+def read_nick_from_discord_card():
+    log("Читаем ник из Discord-карточки...")
+
+    # Находим Loot.png
+    try:
+        loot_pos = pyautogui.locateOnScreen(
+            cfg["img_loot"], confidence=cfg["loot_confidence"]
+        )
+    except Exception as e:
+        log(f"locateOnScreen ошибка: {e}", 'ERR')
+        return None
+
+    if not loot_pos:
+        log("Loot.png не найден для чтения ника", 'ERR')
+        return None
+
+    lx, ly, lw, lh = loot_pos
+    log(f"Loot.png на ({lx},{ly}) w={lw} h={lh}")
+
+    # Карточка начинается сразу правее полоски (небольшой отступ назад)
+    card_x = lx + lw - 10
+    card_y = ly
+    card_w = 420
+    card_h = lh
+
+    dbg(f"Регион карточки: ({card_x},{card_y},{card_w},{card_h})")
+    card_img = grab_region_pil(card_x, card_y, card_w, card_h)
+    save_debug_img_pil(card_img, "discord_card")
+
+    # Масштабируем x3 для точного OCR
+    scale = 3
+    big   = card_img.resize((card_img.width * scale, card_img.height * scale), Image.LANCZOS)
+
+    # OCR с word-координатами для поиска "Falcon Scout"
+    data = pytesseract.image_to_data(
+        big,
+        output_type=pytesseract.Output.DICT,
+        config='--psm 11 -l eng',
+    )
+
+    words, lefts, tops, widths, heights = (
+        data['text'], data['left'], data['top'], data['width'], data['height']
+    )
+
+    if cfg.get("debug_verbose"):
+        visible = [w for w in words if w.strip()]
+        dbg(f"Слова в карточке: {visible[:30]}")
+
+    # Ищем строку с "Falcon Scout"
+    falcon_y  = None
+    row_h     = None
+
+    for i in range(len(words)):
+        w      = words[i].lower().strip()
+        w_next = words[i+1].lower().strip() if i+1 < len(words) else ''
+
+        if 'falcon' in w and 'scout' in w_next:
+            falcon_y, row_h = tops[i], heights[i]
+            log(f"'Falcon Scout' в карточке на scaled y={falcon_y}", 'OK')
+            break
+        if 'falcon' in w and 'scout' in w:
+            falcon_y, row_h = tops[i], heights[i]
+            log(f"'FalconScout' (слиплось) scaled y={falcon_y}", 'OK')
+            break
+        if w == 'falcon':
+            falcon_y, row_h = tops[i], heights[i]
+            log(f"Только 'Falcon' scaled y={falcon_y}", 'WARN')
+            break
+
+    if falcon_y is None:
+        log("'Falcon Scout' не найден в карточке", 'ERR')
+        save_debug_img_pil(big, "discord_card_big_debug")
+        return None
+
+    # ── Обрезаем строку ника ──────────────────────────────
+    #
+    # КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ:
+    # Начинаем с x=0 (левый край карточки), а НЕ от позиции слова Falcon.
+    # Это гарантирует что первые символы ника (напр. "V" в "Vndetta")
+    # не обрезаются если они левее заголовка.
+    #
+    nick_top_s    = falcon_y + row_h + 4       # сразу под строкой Falcon Scout
+    nick_height_s = max(row_h + 10, 70)        # высота с запасом
+    nick_left_s   = 0                          # с самого левого края карточки
+    nick_width_s  = big.width                  # вся ширина карточки
+
+    log(f"Область ника (scaled): x={nick_left_s} y={nick_top_s} "
+        f"w={nick_width_s} h={nick_height_s} "
+        f"[реал: x={card_x} y={card_y + nick_top_s//scale} "
+        f"w={card_w} h={nick_height_s//scale}]")
+
+    nick_crop = big.crop((nick_left_s, nick_top_s,
+                          nick_left_s + nick_width_s,
+                          nick_top_s  + nick_height_s))
+    save_debug_img_pil(nick_crop, "nick_crop_color")
+
+    # Инвертируем (Discord: светлый текст на тёмном фоне)
+    nick_gray = nick_crop.convert('L')
+    nick_inv  = PIL.ImageOps.invert(nick_gray)
+    save_debug_img_pil(nick_inv, "nick_crop_inv")
+
+    # OCR — psm 7 (одна строка текста)
+    raw = pytesseract.image_to_string(
+        nick_inv,
+        config=(
+            '--psm 7 -l eng '
+            '-c tessedit_char_whitelist='
+            'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_- '
+        )
+    ).strip()
+
+    dbg(f"OCR ника raw: '{raw}'")
+
+    # Берём первую непустую строку и убираем лишние пробелы внутри
+    # (OCR иногда ставит пробел между символами одного слова)
+    lines = [l.strip() for l in raw.splitlines() if l.strip()]
+    if not lines:
+        log("Ник не считан", 'ERR')
+        return None
+
+    # Убираем пробелы внутри ника — они появляются из-за иконки аккаунта
+    # перед именем (маленький значок iron/normal выглядит как отдельный символ)
+    nick_raw = lines[0]
+
+    # Если первое "слово" это один символ (иконка/артефакт) — пропускаем его
+    parts = nick_raw.split()
+    if len(parts) >= 2 and len(parts[0]) == 1:
+        # Первый символ скорее всего артефакт OCR от иконки аккаунта
+        nick_clean = ''.join(parts[1:])
+        dbg(f"Убираем первый символ-артефакт '{parts[0]}' → '{nick_clean}'")
+    else:
+        # Убираем все пробелы (join без разделителя) — ник в OSRS без пробелов
+        nick_clean = ''.join(parts)
+
+    log(f"Discord ник: '{nick_clean}'", 'OK')
+    return nick_clean
+
+# ════════════════════════════════════════════════════════════
+#  IRON-ПРОВЕРКА
+# ════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════
+#  ЧАТ — ЧТЕНИЕ И ПАРСИНГ
+#
+#  Формат строки OSRS чата: [HH:MM] PlayerName: text
+#  Строка ввода внизу:      PlayerName: text*   (не парсим)
+#  Системные сообщения — без двоеточия-имени или зелёным цветом.
+# ════════════════════════════════════════════════════════════
+
+# Регулярка для строки чата с временем
+_CHAT_LINE_RE = re.compile(r'\[?(\d{1,2}:\d{2})\]?\s*([A-Za-z0-9][A-Za-z0-9 _-]{0,19}):\s*(.+)')
+
+def _ocr_one_region(rx, ry, rw, rh, label=''):
+    """
+    OCR одного региона с несколькими вариантами пред-обработки.
+    OSRS чат: чёрный фон, белый/жёлтый текст.
+    Пробует runescape2 (если есть) и eng, берёт лучший результат.
+    """
+    if rw < 10 or rh < 10:
+        return ''
+    img_cv2 = grab_region_cv2(rx, ry, rw, rh)
+    scale   = 3
+    img_big = cv2.resize(img_cv2,
+                         (img_cv2.shape[1]*scale, img_cv2.shape[0]*scale),
+                         interpolation=cv2.INTER_LANCZOS4)
+    gray = cv2.cvtColor(img_big, cv2.COLOR_BGR2GRAY)
+
+    tessdata = cfg["tessdata_dir"]
+    best = ''
+
+    for thresh_val in [60, 90, 120, 150]:
+        _, t = cv2.threshold(gray, thresh_val, 255, cv2.THRESH_BINARY)
+
+        # Пробуем runescape2 — OSRS использует кастомный шрифт в чате
+        try:
+            rs2_cfg = (
+                '--psm 6 '
+                '-c tessedit_char_whitelist=abcdefghijklmnopqrstuvwxyz'
+                'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 '
+                f'--tessdata-dir "{tessdata}"'
+            )
+            txt_rs = pytesseract.image_to_string(t, lang='runescape2', config=rs2_cfg)
+            if len(txt_rs.strip()) > len(best.strip()):
+                best = txt_rs
+        except Exception:
+            pass
+
+        # Fallback: стандартный eng
+        txt_eng = pytesseract.image_to_string(t, config='--psm 6 -l eng')
+        if len(txt_eng.strip()) > len(best.strip()):
+            best = txt_eng
+
+    if label:
+        save_debug_img_cv2(gray, f"chat_{label}_gray")
+    return best
+
+def _ocr_chat_region():
+    """
+    Читает чат. Пробует chat_region, затем iron_check_region как запасной.
+    Возвращает строку с наибольшим кол-вом символов.
+    """
+    rx, ry, rw, rh = cfg["chat_region"]
+    text1 = _ocr_one_region(rx, ry, rw, rh, 'main')
+
+    # Запасной регион (обычно шире)
+    rx2, ry2, rw2, rh2 = cfg.get("iron_check_region", [rx, ry, rw, rh])
+    text2 = _ocr_one_region(rx2, ry2, rw2, rh2, 'fallback')
+
+    best = text1 if len(text1.strip()) >= len(text2.strip()) else text2
+    dbg(f"Chat OCR main({len(text1.strip())}c) fallback({len(text2.strip())}c) "
+        f"→ best({len(best.strip())}c)")
+    dbg(f"Chat text: '{best[:300]}'")
+    return best
+
+def detect_my_nickname():
+    """
+    Определяет свой ник из строки ввода чата — она всегда внизу.
+    Формат строки ввода: "NickName: текст*" или просто "NickName:*"
+    Возвращает нормализованный ник или '' если не нашёл.
+    """
+    raw = _ocr_chat_region()
+    # Строка ввода — последняя непустая строка
+    lines = [l.strip() for l in raw.splitlines() if l.strip()]
+    if not lines:
+        return ''
+    # Обычно последние 1-2 строки — строка ввода (может переноситься)
+    for line in reversed(lines[-3:]):
+        # Ищем паттерн "Name:" или "Name: text*"
+        m = re.match(r'^([A-Za-z0-9][A-Za-z0-9 _-]{0,19}):', line)
+        if m:
+            nick = normalize_name(m.group(1))
+            # Проверяем что это не строка с временем [HH:MM]
+            if not re.match(r"^\d{1,2}:\d{2}", line):
+                dbg(f"Автоопределение ника: '{nick}'")
+                return nick
+    return ''
+
+def get_my_nickname():
+    """
+    Возвращает свой ник: из конфига если задан, иначе автоопределение.
+    Кэширует результат автоопределения.
+    """
+    saved = normalize_name(cfg.get("my_nickname", ""))
+    if saved:
+        return saved
+    # Автоопределение
+    detected = detect_my_nickname()
+    if detected:
+        cfg["my_nickname"] = detected
+        log(f"Автоопределён ник: '{detected}'", 'OK')
+    return detected
+
+def read_chat_lines():
+    """
+    Читает чат и возвращает список (time_str, name, text).
+    Фильтрует: строку ввода, свои сообщения, системные уведомления.
+    """
+    raw  = _ocr_chat_region()
+    my_nick = get_my_nickname()
+    result  = []
+
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = _CHAT_LINE_RE.match(line)
+        if not m:
+            continue
+        ts, name, text = m.group(1), m.group(2).strip(), m.group(3).strip()
+        # Пропускаем свои сообщения
+        if my_nick and normalize_name(name) == my_nick:
+            continue
+        result.append((ts, name, text))
+
+    dbg(f"Чат строки: {result[-5:]}")
+    return result
+
+def read_chat_text():
+    """Возвращает весь сырой текст чата нижним регистром (для поиска ключевых слов)."""
+    text = _ocr_chat_region().lower()
+    dbg(f"Chat raw (200): '{text[:200]}'")
+    return text
+
+def get_new_messages(player_name, since_lines):
+    """
+    Возвращает новые строки от player_name которых не было в since_lines.
+    since_lines — предыдущий результат read_chat_lines().
+    """
+    current = read_chat_lines()
+    norm    = normalize_name(player_name)
+    old_set = {(ts, normalize_name(nm), txt) for ts, nm, txt in since_lines}
+    new     = []
+    for ts, name, text in current:
+        if normalize_name(name) == norm:
+            if (ts, norm, text) not in old_set:
+                new.append((ts, name, text))
+    return new
+
+def check_iron_via_chat():
+    """Ищет слово 'iron' в chat_region."""
+    log("Проверяем чат на 'iron'...")
+    text  = read_chat_text()
+    found = bool(re.search(r'\biron\b', text))
+    log(f"Iron найден: {found}", 'WARN' if found else 'OK')
+    return found
+
+def wait_for_trade_or_reply(player_name, timeout=90, check_interval=2.5):
+    """
+    Ждёт одно из:
+      - Новое сообщение от player_name в чате
+      - Трейд принят / оба игрока согласились
+    Возвращает: ('chat', text) | ('trade_accepted',) | ('timeout',)
+    """
+    norm     = normalize_name(player_name)
+    deadline = time.time() + timeout
+    baseline = read_chat_lines()
+    log(f"Ждём ответа от '{player_name}' (до {timeout}с)...")
+
+    while time.time() < deadline:
+        if _stop_event.is_set():
+            return ('timeout',)
+        time.sleep(check_interval)
+
+        raw = read_chat_text()
+
+        # Трейд принят
+        if any(w in raw for w in ['other player', 'accepted', 'both players']):
+            log("Трейд принят!", 'OK')
+            return ('trade_accepted',)
+
+        # Новые сообщения от игрока
+        new_msgs = get_new_messages(player_name, baseline)
+        if new_msgs:
+            ts, name, text = new_msgs[-1]
+            log(f"[{ts}] {name}: '{text}'", 'OK')
+            return ('chat', text)
+
+    log(f"Таймаут {timeout}с — нет ответа", 'WARN')
+    return ('timeout',)
+
+# ════════════════════════════════════════════════════════════
+#  ЧАТ OCR
+# ════════════════════════════════════════════════════════════
+def read_chat():
+    img  = grab_region_pil(*cfg["chat_region"])
+    text = pytesseract.image_to_string(img, config='--psm 6 -l eng')
+    return [l.strip() for l in text.splitlines() if l.strip()]
+
+def get_player_reply(player_name, wait_sec=None):
+    if wait_sec is None:
+        wait_sec = cfg["reply_timeout"]
+    norm     = normalize_name(player_name)
+    deadline = time.time() + wait_sec
+    last     = set(read_chat())
+    log(f"Ждём ответа от '{player_name}' ({wait_sec}с)...")
+    while time.time() < deadline:
+        if _stop_event.is_set():
+            return None
+        time.sleep(2.5)
+        current = read_chat()
+        for line in current:
+            if line in last:
+                continue
+            if norm in normalize_name(line) and ':' in line:
+                reply = line.split(':', 1)[-1].strip()
+                if reply:
+                    log(f"Игрок: '{reply}'", 'OK')
+                    return reply
+        last = set(current)
+    log("Нет ответа", 'WARN')
+    return None
+
+# ════════════════════════════════════════════════════════════
+#  ПОИСК ИГРОКОВ НА МИНИКАРТЕ
+# ════════════════════════════════════════════════════════════
+def find_red_pixels():
+    tl = cfg["minimap_tl"]
+    br = cfg["minimap_br"]
+    w  = br[0] - tl[0]
+    h  = br[1] - tl[1]
+    img = grab_region_cv2(tl[0], tl[1], w, h)
+    pixels = []
+    for x in range(img.shape[1]):
+        for y in range(img.shape[0]):
+            b, g, r = img[y, x]
+            if r < 5 and g > 240 and b > 240:
+                pixels.append((tl[0]+x, tl[1]+y))
+    dbg(f"Красных пикселей: {len(pixels)}")
+    return pixels
+
+def create_arrays(red_pixels):
+    arrays = []
+    while red_pixels:
+        cur   = red_pixels.pop(0)
+        group = [cur]
+        to_add = []
+        for i, p in enumerate(red_pixels):
+            if any(math.sqrt((a[0]-p[0])**2+(a[1]-p[1])**2) <= 10 for a in group):
+                group.append(p)
+                to_add.append(i)
+        for idx in reversed(to_add):
+            group.append(red_pixels.pop(idx))
+        arrays.append(group)
+    return arrays
+
+def find_and_click_nick(near_x=None, near_y=None):
+    """
+    Находит "Lookup" в контекст-меню OSRS через OCR и кликает по нему.
+    "Lookup" открывает профиль игрока в браузере → игра уходит на фон.
+    Discord-бот получает ник из clipboard через Ctrl+C.
+
+    Вызывается ПОСЛЕ click_array (правый клик уже сделан, меню открыто).
+    near_x, near_y — координаты где было меню (для точного OCR).
+    """
+    # Ищем "Lookup" в той же области что и "Trade with"
+    if near_x is not None and near_y is not None:
+        sw, sh = pyautogui.size()
+        margin = 350
+        rx = max(0, near_x - margin)
+        ry = max(0, near_y - margin)
+        rw = min(sw, near_x + margin) - rx
+        rh = min(sh, near_y + margin) - ry
+    else:
+        rx, ry, rw, rh = cfg["context_menu_region"]
+
+    img_cv2          = grab_region_cv2(rx, ry, rw, rh)
+    thresh, data, sf = _ocr_region_runescape(img_cv2)
+    save_debug_img_cv2(thresh, "lookup_menu")
+
+    words, lefts, tops, heights = (
+        data['text'], data['left'], data['top'], data['height']
+    )
+
+    if cfg.get("debug_verbose"):
+        dbg(f"Слова в меню (lookup): {[w for w in words if w.strip()][:20]}")
+
+    for i, w in enumerate(words):
+        if 'lookup' in w.lower() or 'look' in w.lower():
+            cx = int(lefts[i] / sf) + rx
+            cy = int(tops[i]  / sf) + ry + int(heights[i] / sf) // 2
+            log(f"'Lookup' найден на ({cx},{cy})", 'OK')
+            human_move(cx, cy)
+            human_delay(0.1, 0.2)
+            pyautogui.doubleClick(cx, cy)
+            human_delay(0.15, 0.3)
+            pyautogui.hotkey('ctrl', 'c')
+            log("Двойной клик + Ctrl+C → Discord", 'OK')
+            return True
+
+    log("'Lookup' не найден в меню через OCR", 'WARN')
+    return False
+
+def click_array(array):
+    if not array:
+        return
+    avg_x = sum(p[0] for p in array) // len(array)
+    avg_y = sum(p[1] for p in array) // len(array)
+    tx    = avg_x + random.randint(-5, 5)
+    ty    = avg_y + 30 + random.randint(-3, 3)
+    log(f"Клик по игроку ({tx},{ty})")
+    human_move(tx, ty)
+    human_delay(0.05, 0.2)
+    human_click_btn(button='right', clicks=1)
+    human_delay(0.01, 0.2)
+    human_click_btn(button='right', clicks=1)
+    if random.random() < 0.2:
+        human_click_btn(button='right', clicks=1)
+    time.sleep(random.uniform(3.5, 4.5))
+
+# ════════════════════════════════════════════════════════════
+#  ДОМАШНЯЯ ПОЗИЦИЯ — ЖЁЛТЫЙ ПРЯМОУГОЛЬНИК
+#
+#  В TOA рейде RuneLite рисует жёлтые прямоугольники на тайлах.
+#  Наш персонаж должен стоять в ЦЕНТРАЛЬНОМ из них.
+#  Положение прямоугольников меняется в зависимости от угла камеры.
+#  Поэтому ищем их программно по жёлтым пикселям каждый раз.
+# ════════════════════════════════════════════════════════════
+
+def find_yellow_rectangles(search_region=None):
+    """
+    Находит жёлтые прямоугольники на экране (RuneLite tile overlays).
+    Жёлтый в OSRS: R>200, G>200, B<80.
+
+    search_region = (x, y, w, h) — область поиска.
+    Если None — ищет по всему экрану.
+
+    Возвращает список (cx, cy, area) отсортированный по X координате.
+    cx, cy — центр прямоугольника в экранных координатах.
+    """
+    if search_region:
+        rx, ry, rw, rh = search_region
+    else:
+        sw, sh = pyautogui.size()
+        rx, ry, rw, rh = 0, 0, sw, sh
+
+    img = grab_region_cv2(rx, ry, rw, rh)
+
+    # Маска жёлтых пикселей
+    lower = np.array([0,   180, 180], dtype=np.uint8)   # BGR
+    upper = np.array([80,  255, 255], dtype=np.uint8)
+    mask  = cv2.inRange(img, lower, upper)
+
+    save_debug_img_cv2(mask, "yellow_mask")
+
+    # Морфология — заполняем разрывы в линиях
+    kernel = np.ones((3, 3), np.uint8)
+    mask   = cv2.dilate(mask, kernel, iterations=2)
+    mask   = cv2.erode(mask,  kernel, iterations=1)
+
+    # Находим контуры
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    rects = []
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < 1000:   # слишком маленькие — пропускаем
+            continue
+        x, y, w, h = cv2.boundingRect(cnt)
+        cx = rx + x + w // 2
+        cy = ry + y + h // 2
+        rects.append((cx, cy, area, x, y, w, h))
+
+    # Сортируем по X (слева направо)
+    rects.sort(key=lambda r: r[0])
+
+    if rects:
+        dbg(f"Жёлтых прямоугольников: {len(rects)}, "
+            f"позиции X: {[r[0] for r in rects]}")
+    else:
+        dbg("Жёлтых прямоугольников не найдено")
+
+    return rects
+
+def find_center_rectangle(search_region=None):
+    """
+    Находит домашнюю позицию игрока — ЦЕНТРАЛЬНЫЙ прямоугольник.
+
+    Логика по скриншотам:
+    - Вид 1 (три в ряд): три прямоугольника, игрок в СРЕДНЕМ (index 1 по X)
+    - Вид 2 (два видимых, один крупный): два прямоугольника где правый крупнее
+      и содержит игрока — берём ПРАВЫЙ (index 1 по X)
+
+    Ключевое отличие от предыдущей версии:
+    Когда два смежных прямоугольника сливаются в один большой контур,
+    cv2 возвращает ОДИН большой rect. Делим его пополам и берём правую часть.
+
+    Возвращает (cx, cy) или None.
+    """
+    rects = find_yellow_rectangles(search_region)
+    dbg(f"Найдено {len(rects)} жёлтых прямоугольников")
+
+    if not rects:
+        log("Жёлтые прямоугольники не найдены", 'WARN')
+        return None
+
+    # Фильтруем очень маленькие (артефакты < 1000px²)
+    max_area = max(r[2] for r in rects)
+    rects_ok = [r for r in rects if r[2] >= max_area * 0.25]
+    if not rects_ok:
+        rects_ok = rects
+
+    # Логируем все прямоугольники для отладки
+    for r in rects_ok:
+        dbg(f"  Rect: cx={r[0]} cy={r[1]} area={r[2]} x={r[3]} y={r[4]} w={r[5]} h={r[6]}")
+
+    # Сортируем по X (слева направо)
+    rects_ok.sort(key=lambda r: r[0])
+
+    if len(rects_ok) == 1:
+        r = rects_ok[0]
+        # r = (cx_screen, cy_screen, area, x_local, y_local, w_local, h_local)
+        # cx_screen, cy_screen — центр всего bounding box в ЭКРАННЫХ координатах
+        cx_screen = r[0]
+        cy_screen = r[1]
+        rw_local  = r[5]
+        rh_local  = r[6]
+
+        # Вытянутый по горизонтали (W > H*1.5) = два смежных прямоугольника слились
+        if rw_local > rh_local * 1.5:
+            # cx_screen — центр слитого rect
+            # Правая половина = cx_screen + quarter_width
+            quarter = rw_local // 4
+            cx = cx_screen + quarter
+            cy = cy_screen
+            log(f"1 вытянутый rect ({rw_local}x{rh_local}) → правая половина ({cx},{cy})", 'OK')
+            return cx, cy
+
+        cx, cy = cx_screen, cy_screen
+        log(f"1 прямоугольник → ({cx},{cy})", 'OK')
+        return cx, cy
+
+    if len(rects_ok) == 2:
+        # Два прямоугольника — берём ПРАВЫЙ
+        cx, cy = rects_ok[1][0], rects_ok[1][1]
+        log(f"2 прямоугольника → правый ({cx},{cy})", 'OK')
+        return cx, cy
+
+    # 3+ — берём ВТОРОЙ по X (средний = наша позиция)
+    cx, cy = rects_ok[1][0], rects_ok[1][1]
+    log(f"{len(rects_ok)} прямоугольников → второй по X ({cx},{cy})", 'OK')
+    return cx, cy
+
+def go_to_home_position():
+    """
+    Находит центральный жёлтый прямоугольник и кликает в него.
+    Сначала пробует найти программно, fallback — home_region из конфига.
+    """
+    # Область поиска — нижняя часть экрана (игровое поле, не UI)
+    sw, sh = pyautogui.size()
+    # Ищем только в игровой части (исключаем минимальную карту и UI сверху/снизу)
+    search = (0, sh // 5, sw * 2 // 3, sh * 3 // 5)
+
+    pos = find_center_rectangle(search_region=search)
+
+    if pos is None:
+        # Fallback — home_region из конфига
+        hr = cfg.get("home_region", [0, 0, 0, 0])
+        x, y, w, h = hr
+        if w < 5 or h < 5:
+            dbg("home_region не настроен и автопоиск не нашёл — пропускаем")
+            return
+        pos = (x + w // 2, y + h // 2)
+        log(f"Fallback home_region: {pos}", 'WARN')
+
+    cx, cy = pos
+    log(f"Идём на домашнюю позицию ({cx},{cy})")
+    human_move(cx, cy)
+    human_delay(0.05, 0.1)
+    pyautogui.click()
+    time.sleep(random.uniform(1.0, 1.8))
+
+# ════════════════════════════════════════════════════════════
+#  ТРЕЙД + СРАВНЕНИЕ НИКОВ + IRON
+# ════════════════════════════════════════════════════════════
+def check_player(player_x, player_y, discord_nick):
+    """
+    Кликает Trade with, читает chat_region.
+    - Если 'iron' в чате → 'ironman'
+    - Если 'busy' / 'sending trade offer' → 'ok' (игрок обычный, начинаем диалог)
+    - Если 'Trade with' не найдено → 'trade_failed'
+    - Если ники не совпали → 'wrong_player'
+    Возвращает: 'ok' | 'ironman' | 'wrong_player' | 'trade_failed'
+    """
+    log(f"Правый клик ({player_x},{player_y}) для трейда...")
+    # Запоминаем текущее состояние чата чтобы потом найти новые сообщения
+    chat_before = read_chat_lines()
+    human_move(player_x, player_y)
+    human_delay(0.2, 0.4)
+    pyautogui.click(button='right')
+    human_delay(0.7, 1.0)
+
+    tx, ty, osrs_name = find_trade_in_menu_ocr(near_x=player_x, near_y=player_y)
+
+    if tx is None:
+        pyautogui.press('escape')
+        log("Trade with не найдено в меню", 'WARN')
+        return 'trade_failed'
+
+    if not names_match(osrs_name, discord_nick):
+        log(f"Ники НЕ совпали: Discord='{discord_nick}' OSRS='{osrs_name}'", 'WARN')
+        pyautogui.press('escape')
+        return 'wrong_player'
+
+    log("Ники совпали — кликаем Trade...", 'OK')
+    # Плавно двигаем мышь на Trade строку и кликаем
+    pyautogui.moveTo(tx + random.randint(-2, 2),
+                     ty + random.randint(-2, 2),
+                     duration=random.uniform(0.15, 0.25),
+                     tween=pyautogui.easeOutQuad)
+    human_delay(0.05, 0.12)
+    pyautogui.click()
+    log(f"Кликнули Trade на ({tx},{ty}), ждём реакции в чате...", 'DEBUG')
+    # После клика — НЕ двигаем мышь, ждём пока чат обновится
+    # Персонаж стоит на месте (мышь убрана в угол чтобы не мешать)
+    pyautogui.moveTo(10, 10, duration=0.2)
+
+    # Ждём появления реакции в чате — до 10 сек, проверка каждые 1.5с
+    # Ключевые слова которые появятся в чате после Trade:
+    #   - "busy at the moment"     — игрок в другом меню
+    #   - "sending trade offer"    — отправляем запрос
+    #   - "trade offer"            — общее
+    #   - "already on that world"  — уже на этом мире
+    #   - "iron" / "ironman"       — аккаунт айронмен
+    TRADE_KEYWORDS = [
+        'busy at the moment', 'busy at', 'at the moment',
+        'sending trade offer', 'trade offer',
+        'already on that world', 'wish to trade',
+        'iron', 'ironman', 'group ironman', 'hardcore',
+    ]
+
+    deadline_chat = time.time() + 10.0
+    chat_text     = ""
+    attempt       = 0
+    while time.time() < deadline_chat:
+        time.sleep(1.5)
+        attempt += 1
+        chat_text = read_chat_text()
+        dbg(f"Попытка {attempt} чат ({len(chat_text)} симв): "
+            f"'{chat_text[:100]}'")
+        if any(w in chat_text for w in TRADE_KEYWORDS):
+            log(f"Ключевое слово найдено на попытке {attempt}", 'OK')
+            break
+
+    log(f"Чат после трейда (200 сим): '{chat_text[:200]}'")
+
+    # Проверяем iron — достаточно слова 'iron' в любом контексте
+    if re.search(r'\biron\b', chat_text, re.IGNORECASE):
+        log("Iron найден в чате — пропускаем", 'WARN')
+        _stats["ironman"] += 1
+        upd_stats()
+        go_to_home_position()
+        return 'ironman'
+
+    # Проверяем что трейд был отправлен
+    trade_sent = any(w in chat_text for w in [
+        'busy at the moment', 'busy at', 'at the moment',
+        'sending trade offer', 'trade offer',
+        'already on that world', 'wish to trade',
+    ])
+
+    if trade_sent:
+        log("Трейд отправлен / игрок доступен — начинаем диалог", 'OK')
+        return 'ok'
+
+    # OCR не нашёл ключевых слов — но это не значит что промах.
+    #
+    # Частая причина: chat_region захватывает не тот участок
+    # или текст слишком бледный для OCR.
+    #
+    # Политика: если мы успешно кликнули Trade with ПРАВИЛЬНЫМ именем
+    # (ники совпали) — продолжаем диалог в любом случае.
+    # Игрок либо ответит сам, либо нет — тогда будет timeout.
+    if len(chat_text.strip()) > 5:
+        log("Чат непустой но ключевые слова не найдены — продолжаем диалог", 'WARN')
+    else:
+        log("Чат пустой после Trade (OCR не читает?) — продолжаем диалог всё равно", 'WARN')
+        log("Проверь chat_region в настройках если это повторяется часто!", 'WARN')
+    return 'ok'
+
+
+
+# ════════════════════════════════════════════════════════════
+#  ДОБАВЛЕНИЕ В ДРУЗЬЯ
+# ════════════════════════════════════════════════════════════
+def add_friend(player_x, player_y, discord_nick):
+    log(f"Добавляем {discord_nick} в друзья...")
+    human_move(player_x, player_y)
+    human_delay(0.2, 0.4)
+    pyautogui.click(button='right')
+    human_delay(0.7, 1.0)
+
+    # Передаём координаты игрока чтобы искать меню только рядом
+    cx, cy = find_option_in_menu_ocr('add', 'friend',
+                                      near_x=player_x, near_y=player_y)
+    if cx is None:
+        pyautogui.press('escape')
+        log("'Add friend' не найдено", 'ERR')
+        return False
+
+    log(f"'Add friend' на ({cx},{cy})")
+    human_move(cx, cy)
+    human_delay(0.1, 0.25)
+    pyautogui.click()
+    time.sleep(random.uniform(1.0, 2.0))
+
+    try:
+        br  = cfg["minimap_br"]
+        img = grab_region_cv2(0, 0, br[0], br[1])
+        mask  = (img[:,:,1].astype(int) > 150) & \
+                (img[:,:,1].astype(int) > img[:,:,2].astype(int) * 1.5) & \
+                (img[:,:,1].astype(int) > img[:,:,0].astype(int) * 1.5)
+        green = int(np.sum(mask))
+        added = green > 15
+        dbg(f"Зелёных пикселей: {green}")
+    except Exception as e:
+        log(f"Ошибка проверки зелёного ника: {e}", 'ERR')
+        added = False
+
+    if added:
+        log(f"✓ {discord_nick} добавлен!", 'OK')
+        _stats["added"] += 1
+        upd_stats()
+    else:
+        log("Клик был, зелёный ник не подтверждён", 'WARN')
+    return added
+
+# ════════════════════════════════════════════════════════════
+#  ИИ
+# ════════════════════════════════════════════════════════════
+def ai_reply_with_approval(player_msg, history):
+    system = SYSTEM_PROMPT + build_feedback_context()
+    log("Генерируем ответ ИИ...")
+    try:
+        response = client.messages.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=60, system=system, messages=history,
+        )
+        reply = response.content[0].text.strip()[:80]
+    except Exception as e:
+        log(f"Ошибка API: {e}", 'ERR')
+        return None, False
+
+    log(f"ИИ: '{reply}'")
+    log(f"{cfg['hotkey_approve']}=отправить  {cfg['hotkey_reject']}=пропустить ({cfg['ai_approve_timeout']}с)")
+
+    deadline = time.time() + cfg["ai_approve_timeout"]
+    while time.time() < deadline:
+        if keyboard.is_pressed(cfg["hotkey_approve"]):
+            save_feedback(player_msg, reply, True)
+            return reply, True
+        if keyboard.is_pressed(cfg["hotkey_reject"]):
+            save_feedback(player_msg, reply, False)
+            return reply, False
+        time.sleep(0.05)
+
+    save_feedback(player_msg, reply, True)
+    return reply, True
+
+def player_seems_positive(reply):
+    negative = ['no','nah','nope','go away','leave','stop',
+                'not interested','piss off','f off','reported']
+    result = not any(w in reply.lower() for w in negative)
+    if not result:
+        log(f"Негативный ответ: '{reply}'", 'WARN')
+    return result
+
+# ════════════════════════════════════════════════════════════
+#  ЧЕЛОВЕЧНОЕ ПРИВЕТСТВИЕ ПО НИКУ
+# ════════════════════════════════════════════════════════════
+def human_greet_name(nick):
+    """
+    Делает человечное приветствие из ника игрока.
+    Правила:
+      - Убираем цифры из ника
+      - Если несколько слов — берём последнее (или случайное)
+      - Делаем нижний регистр
+      - Добавляем случайное приветствие перед именем
+
+    Примеры:
+      'JDAOD1231'  → 'hi jdaod'
+      'NiceGadod'  → 'gadod yooo' / 'yo nicegadod'
+      'EscanorI'   → 'hey escanor'
+      'Nice Gadod' → 'yo gadod'
+    """
+    greetings = ['hey', 'yo', 'hi', 'heyy', 'oi', 'sup']
+
+    # Убираем цифры
+    clean = re.sub(r'\d+', '', nick).strip()
+    if not clean:
+        clean = nick  # если весь ник из цифр — берём как есть
+
+    # Разбиваем на части по CamelCase или пробелам/дефисам
+    parts = re.sub(r'([a-z])([A-Z])', r'\1 \2', clean)  # CamelCase → слова
+    parts = re.split(r'[\s_-]+', parts)
+    parts = [p.lower() for p in parts if p]
+
+    if not parts:
+        name_part = clean.lower()
+    elif len(parts) == 1:
+        name_part = parts[0]
+    else:
+        # Берём последнее слово (обычно более уникальное)
+        name_part = random.choice([parts[-1], parts[0]])
+
+    # Ограничиваем длину — чат OSRS 80 символов
+    name_part = name_part[:12]
+
+    greet = random.choice(greetings)
+    return f"{greet} {name_part}"
+
+# ════════════════════════════════════════════════════════════
+#  ДИАЛОГ
+# ════════════════════════════════════════════════════════════
+def run_conversation(player_x, player_y, discord_nick):
+    """
+    Флоу:
+      Line 1 → ждём ответ игрока (чат или трейд открылся) до 90с
+      Line 2 → ждём ответ
+      Line 3 (благодарим)
+      Line 4 → ждём ответ
+      Line 5
+      Line 6
+      add_friend
+      Line 7
+      Line 8
+    """
+    log(f"=== Диалог с '{discord_nick}' ===")
+    history = []
+
+    def say(n):
+        msg = pick(n)
+        log(f"[Line {n}] '{msg}'", 'OK')
+        send_chat(msg)
+        history.append({"role": "assistant", "content": msg})
+
+    def wait_reply(sec=None):
+        """Ждёт текстовый ответ игрока в чате. Мышь убирает в угол чтобы персонаж стоял."""
+        pyautogui.moveTo(10, 10, duration=0.15)
+        r = get_player_reply(discord_nick, wait_sec=sec)
+        if r:
+            history.append({"role": "user", "content": r})
+        return r
+
+    def handle_unexpected(reply):
+        if not player_seems_positive(reply):
+            send_chat(pick_decline())
+            return False
+        ai_msg, approved = ai_reply_with_approval(reply, history)
+        if ai_msg and approved:
+            send_chat(ai_msg)
+            history.append({"role": "assistant", "content": ai_msg})
+        return True
+
+    # ── Приветствие ───────────────────────────────────────
+    # Пауза после трейда — персонаж стоит, мышь не двигаем
+    time.sleep(random.uniform(1.5, 3.0))
+
+    greeting = human_greet_name(discord_nick)
+    log(f"Приветствие: '{greeting}'", 'OK')
+    send_chat(greeting)
+    history.append({"role": "assistant", "content": greeting})
+    # После отправки сообщения — убираем мышь чтобы персонаж не шёл
+    pyautogui.moveTo(10, 10, duration=0.2)
+
+    # Ждём ответа: игрок написал или открыл трейд (90 сек)
+    log("Ждём ответа на приветствие (до 90с)... персонаж стоит на месте")
+    result = wait_for_trade_or_reply(discord_nick, timeout=90)
+
+    if _stop_event.is_set(): return
+
+    if result[0] == 'timeout':
+        log("Игрок не ответил на приветствие — возвращаемся на позицию", 'WARN')
+        go_to_home_position()
+        return
+
+    if result[0] == 'trade_accepted':
+        log("Игрок открыл трейд-окно!", 'OK')
+        human_delay(0.5, 1.0)
+        pyautogui.press('escape')
+        time.sleep(random.uniform(0.5, 1.0))
+    elif result[0] == 'chat':
+        reply = result[1]
+        history.append({"role": "user", "content": reply})
+        if not player_seems_positive(reply):
+            handle_unexpected(reply)
+            go_to_home_position()
+            return
+
+    # ── Line 1: просим брюшки ─────────────────────────────
+    time.sleep(random.uniform(1.0, 2.5))
+    say(1)
+    pyautogui.moveTo(10, 10, duration=0.2)  # убираем мышь — персонаж стоит
+
+    # Ждём ответа на Line 1 (до 90 сек)
+    result = wait_for_trade_or_reply(discord_nick, timeout=90)
+
+    if _stop_event.is_set(): return
+
+    if result[0] == 'timeout':
+        log("Игрок не ответил на Line 1 — возвращаемся на позицию", 'WARN')
+        go_to_home_position()
+        return
+
+    if result[0] == 'trade_accepted':
+        log("Игрок открыл трейд-окно!", 'OK')
+        human_delay(0.5, 1.0)
+        pyautogui.press('escape')
+        time.sleep(random.uniform(0.5, 1.0))
+        say(2)
+    elif result[0] == 'chat':
+        reply = result[1]
+        history.append({"role": "user", "content": reply})
+        positive = any(w in reply.lower() for w in
+                       ['sure','yeah','ok','yep','yes','ofc','no prob','of course',
+                        'go ahead','np','fine'])
+        if not positive:
+            if not handle_unexpected(reply): return
+            reply2 = wait_reply(30)
+            if not reply2 or _stop_event.is_set(): return
+        time.sleep(random.uniform(0.5, 1.5))
+        say(2)
+
+    # ── Ждём после Line 2 ─────────────────────────────────
+    reply = wait_reply(60)
+    if not reply or _stop_event.is_set(): return
+
+    # ── Line 3: благодарим ────────────────────────────────
+    say(3)
+
+    # ── Line 4: спрашиваем про рнг ───────────────────────
+    time.sleep(random.uniform(1.0, 2.5))
+    say(4)
+    reply = wait_reply(60)
+    if not reply or _stop_event.is_set(): return
+    on_topic = any(w in reply.lower() for w in
+                   ['drop','luck','rng','dry','spooned','spoon',
+                    'yeah','nah','lol','nothing','purp','pet'])
+    if not on_topic:
+        if not handle_unexpected(reply): return
+
+    # ── Line 5 ────────────────────────────────────────────
+    time.sleep(random.uniform(1.0, 2.0))
+    say(5)
+    reply = wait_reply(45)
+    if reply and not player_seems_positive(reply):
+        handle_unexpected(reply)
+        return
+
+    # ── Line 6 ────────────────────────────────────────────
+    time.sleep(random.uniform(0.8, 2.0))
+    say(6)
+
+    # ── Добавляем в друзья ────────────────────────────────
+    time.sleep(random.uniform(0.5, 1.2))
+    add_friend(player_x, player_y, discord_nick)
+
+    # ── Line 7 ────────────────────────────────────────────
+    time.sleep(random.uniform(0.5, 1.5))
+    say(7)
+
+    # ── Line 8 ────────────────────────────────────────────
+    time.sleep(random.uniform(1.0, 2.5))
+    say(8)
+
+    log(f"=== Диалог с '{discord_nick}' завершён ===", 'OK')
+
+# ════════════════════════════════════════════════════════════
+#  ОБРАБОТКА ОДОБРЕННОГО ИГРОКА
+# ════════════════════════════════════════════════════════════
+def handle_approved_player(array):
+    _stats["found"] += 1
+    upd_stats()
+    log("★ Loot.png найден!", 'OK')
+
+    discord_nick = read_nick_from_discord_card()
+    oi = cfg["osrs_icon"]
+
+    if not discord_nick:
+        log("Ник не считан → возвращаемся в игру", 'ERR')
+        human_move(oi[0] + random.randint(-3,3), oi[1] + random.randint(-3,3))
+        pyautogui.click(oi)
+        return False
+
+    log("Возвращаемся в OSRS...")
+    human_move(oi[0] + random.randint(-3,3), oi[1] + random.randint(-3,3))
+    human_delay(0.1, 0.3)
+    pyautogui.click(oi)
+    time.sleep(random.uniform(1.5, 2.0))
+
+    avg_x    = sum(p[0] for p in array) // len(array)
+    avg_y    = sum(p[1] for p in array) // len(array)
+    player_x = avg_x
+    player_y = avg_y + 30
+    log(f"Координаты игрока: ({player_x},{player_y})")
+
+    result = check_player(player_x, player_y, discord_nick)
+
+    if result == 'wrong_player':
+        _stats["wrong"] += 1
+        upd_stats()
+        return True
+    if result == 'ironman':
+        log("Айронмен — пропускаем", 'WARN')
+        return False
+    if result == 'trade_failed':
+        log("Трейд не открылся (промах) — пропускаем без смены мира", 'WARN')
+        return False
+
+    time.sleep(random.uniform(1.0, 2.0))
+    run_conversation(player_x, player_y, discord_nick)
+    go_to_home_position()
+    return False
+
+# ════════════════════════════════════════════════════════════
+#  ГЛАВНЫЙ ЦИКЛ
+# ════════════════════════════════════════════════════════════
+def bot_loop():
+    global bot_running
+    _stop_event.clear()
+    load_feedback()
+    log("=== БОТ ЗАПУЩЕН ===", 'OK')
+    log(f"Tesseract: {cfg['tesseract_path']}")
+    # Автоопределение своего ника при старте
+    my_nick = get_my_nickname()
+    if my_nick:
+        log(f"Мой ник: '{my_nick}'", 'OK')
+    else:
+        log("Мой ник не определён — укажи в настройках или дай боту прочитать чат", 'WARN')
+    log(f"TESSDATA_PREFIX: {os.environ.get('TESSDATA_PREFIX','не задан')}")
+    log(f"context_menu_region: {cfg['context_menu_region']}")
+
+    oi = cfg["osrs_icon"]
+    br = cfg["minimap_br"]
+
+    pyautogui.rightClick(br[0], br[1])
+    time.sleep(1)
+    go_to_home_position()
+
+    processed = []
+
+    while not _stop_event.is_set():
+        if keyboard.is_pressed(cfg["hotkey_stop"]):
+            log("Стоп хоткей", 'WARN')
+            break
+
+        pixels = find_red_pixels()
+        arrays = create_arrays(pixels)
+        log(f"Групп игроков: {len(arrays)}")
+
+        if not arrays or len(arrays) > cfg["max_players"]:
+            human_delay(0.5, 1.2)
+            pyautogui.press('right', presses=2)
+            _stats["worlds"] += 1
+            upd_stats()
+            log("Смена мира...")
+            processed = []
+            _interruptible_sleep(random.uniform(cfg["world_switch_min"],
+                                                cfg["world_switch_max"]))
+            continue
+
+        random.shuffle(arrays)
+
+        for array in arrays:
+            if _stop_event.is_set():
+                break
+            if array[0] in processed:
+                continue
+
+            log(f"--- Группа {array[0]} ---")
+
+            # Шаг 1: правый клик по игроку на миникарте (игра сворачивается)
+            click_array(array)
+
+            # Шаг 2: двойной клик по нику → ник улетает в Discord-бот
+            # Передаём координаты где кликали чтобы OCR искал рядом
+            avg_x_tmp = sum(p[0] for p in array) // len(array)
+            avg_y_tmp = sum(p[1] for p in array) // len(array)
+            found = find_and_click_nick(near_x=avg_x_tmp, near_y=avg_y_tmp + 30)
+            if not found:
+                log("Ник не найден — пропускаем игрока", 'WARN')
+                processed.append(array[0])
+                continue
+
+            # Шаг 3: возвращаемся в OSRS
+            log("Возвращаемся в OSRS для проверки Loot.png...")
+            human_move(oi[0] + random.randint(-3,3), oi[1] + random.randint(-3,3))
+            human_delay(0.1, 0.3)
+            pyautogui.click(oi)
+
+            # Шаг 4: ждём пока Discord-бот обработает и покажет Loot.png
+            wait_t = random.uniform(2.7, 3.3)
+            log(f"Ждём {wait_t:.1f}с (Discord проверяет ник)...")
+            time.sleep(wait_t)
+
+            loot = None
+            # Пробуем с разными уровнями confidence — от высокого к низкому
+            for loot_conf in [cfg["loot_confidence"], 0.80, 0.70]:
+                try:
+                    loot = pyautogui.locateOnScreen(
+                        cfg["img_loot"], confidence=loot_conf
+                    )
+                    if loot:
+                        log(f"Loot.png найден (conf={loot_conf}) на {loot}", 'OK')
+                        # Debug скриншот с выделенной областью
+                        if cfg.get("debug_screenshots"):
+                            ts = time.strftime('%H%M%S')
+                            sw2, sh2 = pyautogui.size()
+                            full_img = grab_region_cv2(0, 0, sw2, sh2)
+                            lx2, ly2, lw2, lh2 = (int(loot.left), int(loot.top),
+                                                   int(loot.width), int(loot.height))
+                            cv2.rectangle(full_img, (lx2, ly2),
+                                          (lx2+lw2, ly2+lh2), (0,255,0), 3)
+                            path = os.path.join(DEBUG_DIR, f"{ts}_loot_found.png")
+                            cv2.imwrite(path, full_img)
+                            log(f"Debug: {path}", 'DEBUG')
+                        break
+                except Exception as e:
+                    dbg(f"locateOnScreen conf={loot_conf}: {e}")
+                    loot = None
+            if not loot:
+                dbg("Loot.png не найден ни при каком confidence")
+
+            if loot:
+                need_switch = handle_approved_player(array)
+                if need_switch:
+                    processed = []
+                    break
+            else:
+                log("Не одобрен")
+                human_delay(0.15, 0.3)
+                human_move(oi[0] + random.randint(-3,3), oi[1] + random.randint(-3,3))
+                pyautogui.click(oi)
+                human_delay(0.1, 0.2)
+                pyautogui.rightClick(br[0]+random.randint(-5,5),
+                                     br[1]+random.randint(-5,5))
+
+            processed.append(array[0])
+
+        if not _stop_event.is_set():
+            human_delay(0.5, 1.0)
+            pyautogui.press('right', presses=2)
+            _stats["worlds"] += 1
+            upd_stats()
+            log("Смена мира (обход завершён)")
+            processed = []
+            _interruptible_sleep(random.uniform(cfg["world_switch_min"],
+                                                cfg["world_switch_max"]))
+
+    bot_running = False
+    log("=== БОТ ОСТАНОВЛЕН ===", 'WARN')
+
+
+def _interruptible_sleep(seconds):
+    """Sleep разбитый на 0.5с — прерывается по _stop_event."""
+    steps = int(seconds / 0.5)
+    for _ in range(steps):
+        if _stop_event.is_set():
+            return
+        time.sleep(0.5)
+    remaining = seconds - steps * 0.5
+    if remaining > 0 and not _stop_event.is_set():
+        time.sleep(remaining)
+
+
+def start_bot():
+    global bot_running
+    if bot_running:
+        return
+    bot_running = True
+    threading.Thread(target=bot_loop, daemon=True).start()
+
+def stop_bot():
+    global bot_running
+    _stop_event.set()
+    bot_running = False
+    log("Команда остановки отправлена...", 'WARN')
+
+
+if __name__ == '__main__':
+    load_config()
+    gui.set_callbacks(start_bot, stop_bot, lambda: bot_running)
+    app = gui.RecruitApp()
+    app.mainloop()
